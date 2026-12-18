@@ -45,6 +45,23 @@ def _bars_frame(bars: list) -> pd.DataFrame:
     return frame.drop_duplicates("date").sort_values("date").set_index("date")
 
 
+def _coerce_float(value) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return math.nan
+
+
+def _index_bars(bars: list) -> dict[str, list]:
+    """把腾讯返回的行按日期建索引；重复日期保留首次出现，与 _bars_frame 一致。"""
+    indexed: dict[str, list] = {}
+    for row in bars:
+        date = str(row[0])
+        if date not in indexed:
+            indexed[date] = row
+    return indexed
+
+
 def index_trading_days(end: str | None, count: int) -> pd.DatetimeIndex:
     """按同一抓取根数取上证指数的真实交易日序列（交易日历的唯一事实来源）。"""
     end = end or datetime.now().strftime("%Y-%m-%d")
@@ -180,23 +197,28 @@ def _fetch_code(
         raw_bars, raw_name = ds.fetch_chunk(
             code, end=end, count=count, fq="", retries=retries, timeout=timeout
         )
-        hfq = _bars_frame(hfq_bars)
-        raw = _bars_frame(raw_bars)
-        common = hfq.index.intersection(raw.index).sort_values()
-        if len(common) == 0:
+        hfq = _index_bars(hfq_bars)
+        raw = _index_bars(raw_bars)
+        common = sorted(set(hfq) & set(raw))
+        if not common:
             raise RuntimeError(f"{code} 没有可合并的后复权/原始日线")
 
-        volume = live.normalise_volume(code, raw.loc[common, "volume"])
+        share_unit = panel._is_share_unit(code)
         rows = []
         for date in common:
-            raw_close = float(raw.at[date, "close"])
+            hfq_row = hfq[date]
+            raw_row = raw[date]
+            raw_open = _coerce_float(raw_row[1])
+            raw_close = _coerce_float(raw_row[2])
+            raw_volume = _coerce_float(raw_row[5])
+            volume = raw_volume / (100.0 if share_unit else 1.0)
             rows.append({
-                "date": str(date.date()),
-                "open": float(hfq.at[date, "open"]),
-                "close": float(hfq.at[date, "close"]),
-                "open_raw": float(raw.at[date, "open"]),
+                "date": date,
+                "open": _coerce_float(hfq_row[1]),
+                "close": _coerce_float(hfq_row[2]),
+                "open_raw": raw_open,
                 "close_raw": raw_close,
-                "amount": float(volume.at[date] * 100.0 * raw_close),
+                "amount": volume * 100.0 * raw_close,
             })
         result = {"code": code, "name": name or raw_name or "", "rows": rows}
         live.atomic_write_json(target, result)
@@ -225,12 +247,11 @@ def fetch_market_rows(
     # 只保留滚动窗口及本次抓取根数所需日期，防止退市股的旧 bar 把面板日期并集拉大。
     # 按日历日放宽到 2 倍根数，避免春节/国庆长假导致交易日不足。
     cutoff = expected - pd.Timedelta(days=max(int(bars), live.ROLLING_DAYS) * 2 + 30)
+    cutoff_date = str(cutoff.date())
 
-    close_series: dict[str, pd.Series] = {}
-    raw_series: dict[str, pd.Series] = {}
-    amount_series: dict[str, pd.Series] = {}
-    open_series: dict[str, pd.Series] = {}
-    open_raw_series: dict[str, pd.Series] = {}
+    panel_keys = ("close", "amount", "close_raw", "open", "open_raw")
+    dates_by_code: dict[str, np.ndarray] = {}
+    values_by_code: dict[str, np.ndarray] = {}
     names: dict[str, str] = {}
     failed: list[tuple[str, str]] = []
     print(
@@ -251,21 +272,33 @@ def fetch_market_rows(
                 for code in batch
             }
             for future in as_completed(futures):
-                code = futures[future]
+                code = futures.pop(future)
                 try:
                     result = future.result()
                     names[code] = result.get("name", "")
-                    frame = pd.DataFrame(result["rows"])
-                    if not frame.empty:
-                        frame["date"] = pd.to_datetime(frame["date"])
-                        frame = frame.set_index("date").sort_index()
-                        frame = frame.loc[frame.index >= cutoff]
-                    if not frame.empty:
-                        close_series[code] = frame["close"].astype(np.float32)
-                        open_series[code] = frame["open"].astype(np.float32)
-                        open_raw_series[code] = frame["open_raw"].astype(np.float32)
-                        raw_series[code] = frame["close_raw"].astype(np.float32)
-                        amount_series[code] = frame["amount"].astype(np.float32)
+                    rows = result.get("rows") or []
+                    selected = [
+                        row for row in rows
+                        if str(row.get("date", "")) >= cutoff_date
+                    ]
+                    if selected:
+                        selected.sort(key=lambda row: row["date"])
+                        dates_by_code[code] = np.array(
+                            [row["date"] for row in selected], dtype="datetime64[D]"
+                        )
+                        values_by_code[code] = np.array(
+                            [
+                                [
+                                    row["close"],
+                                    row["amount"],
+                                    row["close_raw"],
+                                    row["open"],
+                                    row["open_raw"],
+                                ]
+                                for row in selected
+                            ],
+                            dtype=np.float32,
+                        )
                 except Exception as exc:  # noqa: BLE001
                     failed.append((code, str(exc)))
                 done += 1
@@ -278,12 +311,27 @@ def fetch_market_rows(
         preview = "; ".join(f"{code}: {err}" for code, err in failed[:10])
         print(f"[WARN] {len(failed)} 只抓取失败（截取前10）: {preview}", flush=True)
 
+    if values_by_code:
+        all_dates = np.unique(np.concatenate(list(dates_by_code.values())))
+        columns = sorted(values_by_code)
+        index = pd.DatetimeIndex(all_dates.astype("datetime64[ns]"))
+        arrays = {
+            key: np.full((len(index), len(columns)), np.nan, dtype=np.float32)
+            for key in panel_keys
+        }
+        for column, code in enumerate(columns):
+            positions = np.searchsorted(all_dates, dates_by_code[code])
+            values = values_by_code[code]
+            for offset, key in enumerate(panel_keys):
+                arrays[key][positions, column] = values[:, offset]
+        frames = {
+            key: pd.DataFrame(arrays[key], index=index, columns=columns)
+            for key in panel_keys
+        }
+    else:
+        frames = {key: pd.DataFrame() for key in panel_keys}
     return {
-        "close": pd.DataFrame(close_series).sort_index(),
-        "amount": pd.DataFrame(amount_series).sort_index(),
-        "close_raw": pd.DataFrame(raw_series).sort_index(),
-        "open": pd.DataFrame(open_series).sort_index(),
-        "open_raw": pd.DataFrame(open_raw_series).sort_index(),
+        **frames,
         "names": names,
         "stage_dir": stage_dir,
     }
