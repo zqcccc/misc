@@ -139,6 +139,29 @@ def test_merge_allows_float64_updates_into_float32_cache():
     assert merged["close"].dtypes["a"] == np.float32
 
 
+def test_merge_truncates_out_of_window_dates_before_alignment():
+    old_dates = pd.bdate_range("2026-11-23", periods=3)
+    old_close = pd.DataFrame({"a": [1.0, 2.0, 3.0]}, index=old_dates)
+    old = {"close": old_close, "amount": old_close.copy(), "close_raw": old_close.copy()}
+    stale_date = pd.Timestamp("2015-01-05")
+    new_close = pd.DataFrame(
+        {"a": [np.nan, 2.5, 4.0, 5.0], "delisted": [9.0, np.nan, np.nan, np.nan]},
+        index=pd.DatetimeIndex([stale_date, old_dates[1], old_dates[2], pd.Timestamp("2026-11-26")]),
+    )
+
+    merged = live_smallcap.merge_market_rows(
+        old, new_close, new_close, new_close, rolling_days=3
+    )
+
+    assert list(merged["close"].index) == [
+        pd.Timestamp("2026-11-24"),
+        pd.Timestamp("2026-11-25"),
+        pd.Timestamp("2026-11-26"),
+    ]
+    assert merged["close"]["a"].tolist() == pytest.approx([2.5, 4.0, 5.0])
+    assert merged["close"]["delisted"].isna().all()
+
+
 def test_coverage_gate_rejects_partial_cross_section():
     dates = pd.bdate_range("2026-01-01", periods=2)
     codes = [f"c{i}" for i in range(100)]
@@ -645,6 +668,38 @@ def test_fetch_market_rows_staging_path_includes_bars(tmp_path):
     assert result["close"].empty
 
 
+def test_fetch_market_rows_drops_rows_outside_rolling_window(tmp_path, monkeypatch):
+    """退市股只返回多年以前的 bar 时，不能进入本次抓取面板的日期并集。"""
+    svc = _import_live_service()
+    expected = pd.Timestamp("2026-11-27")
+    stale_row = {
+        "date": "2015-01-05", "open": 1.0, "close": 1.0,
+        "open_raw": 1.0, "close_raw": 1.0, "amount": 1e6,
+    }
+    recent_rows = [
+        {"date": "2026-11-26", "open": 9.9, "close": 10.0,
+         "open_raw": 9.9, "close_raw": 10.0, "amount": 1e8},
+        {"date": "2026-11-27", "open": 10.0, "close": 10.1,
+         "open_raw": 10.0, "close_raw": 10.1, "amount": 1.1e8},
+    ]
+
+    def _fake_fetch(code, end, count, stage_dir, retries=2, timeout=8):
+        if code == "sh600001":
+            return {"code": code, "name": "退市示例", "rows": [stale_row]}
+        return {"code": code, "name": "示例", "rows": recent_rows}
+
+    monkeypatch.setattr(svc, "_fetch_code", _fake_fetch)
+
+    result = svc.fetch_market_rows(
+        codes=["sh600001", "sh600000"], expected=expected,
+        cache_dir=tmp_path, bars=62, workers=1,
+    )
+
+    assert "sh600001" not in result["close"].columns
+    assert result["names"]["sh600001"] == "退市示例"
+    assert list(result["close"].index) == [pd.Timestamp("2026-11-26"), pd.Timestamp("2026-11-27")]
+
+
 # ---------------------------------------------------------------- 单代码抓取冷却与失败标记
 
 
@@ -679,6 +734,34 @@ def test_fetch_code_reuses_valid_rows_without_cooldown(tmp_path, monkeypatch):
     result = svc._fetch_code("sh600001", "2026-11-27", 62, stage_dir)
 
     assert result["rows"] == payload["rows"]
+
+
+def test_fetch_code_refetches_when_cached_rows_end_before_target(tmp_path, monkeypatch):
+    """断点最后日期早于目标交易日：不得复用，必须重新请求并覆盖。"""
+    svc = _import_live_service()
+    stage_dir = tmp_path / "staging" / "2026-11-27-62"
+    stage_dir.mkdir(parents=True)
+    stale = _valid_rows_payload("sh600001")
+    stale["rows"][0]["date"] = "2026-11-26"
+    (stage_dir / "sh600001.json").write_text(json.dumps(stale), encoding="utf-8")
+    calls: list[str] = []
+
+    def _fake_fetch(code, end, count, fq="hfq", retries=8, timeout=20):
+        calls.append(fq)
+        rows = [
+            ["2026-11-26", "9.9", "10.0", "10.1", "9.8", "1000"],
+            ["2026-11-27", "10.0", "10.1", "10.2", "9.9", "1100"],
+        ]
+        return rows, "示例"
+
+    monkeypatch.setattr(svc.ds, "fetch_chunk", _fake_fetch)
+
+    result = svc._fetch_code("sh600001", "2026-11-27", 62, stage_dir)
+
+    assert calls == ["hfq", ""]
+    assert result["rows"][-1]["date"] == "2026-11-27"
+    saved = json.loads((stage_dir / "sh600001.json").read_text(encoding="utf-8"))
+    assert saved["rows"][-1]["date"] == "2026-11-27"
 
 
 def test_fetch_code_skips_within_failure_cooldown(tmp_path, monkeypatch):
@@ -746,3 +829,69 @@ def test_fetch_code_writes_failure_marker(tmp_path, monkeypatch):
     assert marker["code"] == "sh600001"
     assert "connection reset" in marker["error"]
     assert before <= marker["failed_at"] <= time.time()
+
+
+def test_run_once_removes_stage_dir_after_success(tmp_path, monkeypatch):
+    """成功路径必须清理 staging；旧代码引用未定义 stage_dir 会在发布后抛 NameError。"""
+    import types
+
+    svc = _import_live_service()
+    expected = pd.Timestamp("2026-11-27")
+    dates = pd.DatetimeIndex([expected])
+    frame = pd.DataFrame({"sh600000": [10.0], "sh600001": [11.0]}, index=dates)
+    stage_dir = tmp_path / "staging" / "2026-11-27-400"
+    stage_dir.mkdir(parents=True)
+    (stage_dir / "sh600000.json").write_text("{}", encoding="utf-8")
+    meta = tmp_path / "meta.csv"
+    meta.write_text("code,name,bars\nsh600000,示例,300\nsh600001,示例二,300\n", encoding="utf-8")
+    out = tmp_path / "out.json"
+    out.write_text(json.dumps({"configs": {}}), encoding="utf-8")
+    fetched = {
+        "close": frame, "amount": frame, "close_raw": frame,
+        "open": frame, "open_raw": frame,
+        "names": {"sh600000": "示例", "sh600001": "示例二"},
+        "stage_dir": stage_dir,
+    }
+    state = {"last_processed_date": "2026-11-26", "last_rebalance_date": "2026-11-20"}
+    deliverable = {
+        "latest_trading_date": "2026-11-27",
+        "latest_rebalance_date": "2026-11-20",
+        "configs": {},
+    }
+
+    monkeypatch.setattr(svc, "refresh_universe_if_due", lambda cache_dir: None)
+    monkeypatch.setattr(svc, "load_codes", lambda meta_path, universe_path: ["sh600000", "sh600001"])
+    monkeypatch.setattr(svc.live, "load_market_cache", lambda cache_dir: None)
+    monkeypatch.setattr(svc, "fetch_market_rows", lambda **kwargs: fetched)
+    monkeypatch.setattr(svc.panel, "clean_bad_ticks", lambda merged: (merged, 0))
+    monkeypatch.setattr(
+        svc.live, "validate_latest_cross_section",
+        lambda cached, cleaned, expected_date, min_coverage=0.95: {"coverage": 1.0},
+    )
+    monkeypatch.setattr(svc, "index_trading_days", lambda end, count: dates)
+    monkeypatch.setattr(svc.live, "assert_trading_calendar_complete", lambda *args, **kwargs: None)
+    monkeypatch.setattr(svc.live, "save_market_cache", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        svc.adjust, "build_scoring_panels",
+        lambda *args, **kwargs: types.SimpleNamespace(
+            close=frame, open=frame, unresolved_events=[], factor_valid=None
+        ),
+    )
+    monkeypatch.setattr(svc, "update_deliverable", lambda *args, **kwargs: (deliverable, state, False))
+
+    def _must_not_notify(*args, **kwargs):
+        raise AssertionError("未触发调仓时不应发送通知")
+
+    monkeypatch.setattr(svc, "notify_rebalance_if_needed", _must_not_notify)
+    args = types.SimpleNamespace(
+        out=str(out), cache_dir=str(tmp_path), meta=str(meta), workers=1,
+        min_coverage=0.95, end="2026-11-27",
+    )
+
+    result = svc.run_once(args)
+
+    assert result is deliverable
+    assert not stage_dir.exists()
+    saved_state = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert saved_state["last_success_market_date"] == "2026-11-27"
+    assert json.loads(out.read_text(encoding="utf-8"))["latest_trading_date"] == "2026-11-27"

@@ -306,24 +306,29 @@ def merge_market_rows(
         "open_raw": open_raw_rows if open_raw_rows is not None else pd.DataFrame(),
     }
 
+    all_frames = list(olds.values()) + list(news.values())
     all_columns = pd.Index([])
-    for frame in list(olds.values()) + list(news.values()):
+    for frame in all_frames:
         all_columns = all_columns.union(frame.columns)
     columns = all_columns.sort_values()
+    date_frames = [
+        olds["close"], olds["amount"], olds["close_raw"],
+        news["close"], news["amount"], news["close_raw"],
+    ]
+    all_dates = pd.Index([])
+    for frame in date_frames:
+        all_dates = all_dates.union(frame.index)
+    span = all_dates.sort_values()[-rolling_days:]
 
     merged: dict[str, pd.DataFrame] = {}
     for key in olds:
-        old = olds[key].reindex(columns=columns)
-        new = news[key].reindex(columns=columns)
-        dates = old.index.union(new.index).sort_values()
-        base = old.reindex(index=dates, columns=columns).copy()
-        aligned_new = new.reindex(index=dates, columns=columns)
-        merged[key] = aligned_new.combine_first(base)
-    span = (
-        merged["close"].index.union(merged["amount"].index)
-        .union(merged["close_raw"].index).sort_values()[-rolling_days:]
-    )
-    return {key: frame.reindex(span).astype(np.float32) for key, frame in merged.items()}
+        old = olds[key].reindex(index=span, columns=columns)
+        new = news[key].reindex(index=span, columns=columns)
+        values = np.where(new.notna().to_numpy(), new.to_numpy(), old.to_numpy())
+        merged[key] = pd.DataFrame(
+            values.astype(np.float32, copy=False), index=span, columns=columns
+        )
+    return merged
 
 
 def validate_latest_cross_section(

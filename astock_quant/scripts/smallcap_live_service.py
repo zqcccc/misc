@@ -142,7 +142,8 @@ def _fetch_code(
 ) -> dict:
     """抓取单只代码并写断点；每代码有明确的时间上限（retries×timeout）。
 
-    - 已有带 open 的有效 rows：直接复用，不受失败冷却影响；
+    - 已有带 open 且最后一根 bar 覆盖目标日 end 的有效 rows：直接复用，不受失败冷却影响；
+      最后日期早于 end 的断点可能是盘中/当日 bar 未发布时写入的旧数据，必须重抓；
     - 存在失败标记且未过期（failed_at 距今 < FETCH_FAILURE_COOLDOWN）：立即抛错跳过，
       避免单只坏代码把整批拖住；
     - 失败标记过期或格式过旧：删掉重试；再次失败时覆盖写新的失败标记。
@@ -156,7 +157,12 @@ def _fetch_code(
             target.unlink(missing_ok=True)
         if saved is not None:
             rows = saved.get("rows") or []
-            if rows and "open" in rows[0] and "open_raw" in rows[0]:
+            if (
+                rows
+                and "open" in rows[0]
+                and "open_raw" in rows[0]
+                and str(rows[-1].get("date", "")) >= str(end)
+            ):
                 return saved
             failed_at = saved.get("failed_at")
             if failed_at and time.time() - float(failed_at) < FETCH_FAILURE_COOLDOWN:
@@ -216,6 +222,9 @@ def fetch_market_rows(
     """按显式给定的抓取根数拉取全市场日线；断点目录带 bars，避免复用更小批次的残缺文件。"""
     stage_dir = Path(cache_dir) / "staging" / f"{expected.date()}-{bars}"
     stage_dir.mkdir(parents=True, exist_ok=True)
+    # 只保留滚动窗口及本次抓取根数所需日期，防止退市股的旧 bar 把面板日期并集拉大。
+    # 按日历日放宽到 2 倍根数，避免春节/国庆长假导致交易日不足。
+    cutoff = expected - pd.Timedelta(days=max(int(bars), live.ROLLING_DAYS) * 2 + 30)
 
     close_series: dict[str, pd.Series] = {}
     raw_series: dict[str, pd.Series] = {}
@@ -245,15 +254,18 @@ def fetch_market_rows(
                 code = futures[future]
                 try:
                     result = future.result()
-                    frame = pd.DataFrame(result["rows"])
-                    frame["date"] = pd.to_datetime(frame["date"])
-                    frame = frame.set_index("date").sort_index()
-                    close_series[code] = frame["close"]
-                    open_series[code] = frame["open"]
-                    open_raw_series[code] = frame["open_raw"]
-                    raw_series[code] = frame["close_raw"]
-                    amount_series[code] = frame["amount"]
                     names[code] = result.get("name", "")
+                    frame = pd.DataFrame(result["rows"])
+                    if not frame.empty:
+                        frame["date"] = pd.to_datetime(frame["date"])
+                        frame = frame.set_index("date").sort_index()
+                        frame = frame.loc[frame.index >= cutoff]
+                    if not frame.empty:
+                        close_series[code] = frame["close"].astype(np.float32)
+                        open_series[code] = frame["open"].astype(np.float32)
+                        open_raw_series[code] = frame["open_raw"].astype(np.float32)
+                        raw_series[code] = frame["close_raw"].astype(np.float32)
+                        amount_series[code] = frame["amount"].astype(np.float32)
                 except Exception as exc:  # noqa: BLE001
                     failed.append((code, str(exc)))
                 done += 1
@@ -608,7 +620,7 @@ def run_once(args: argparse.Namespace) -> dict:
     state["last_success_market_date"] = str(expected.date())
     live.atomic_write_json(out_path, deliverable)
     live.atomic_write_json(state_path, state)
-    shutil.rmtree(stage_dir, ignore_errors=True)
+    shutil.rmtree(fetched["stage_dir"], ignore_errors=True)
 
     if rebalanced:
         notify_rebalance_if_needed(deliverable)
